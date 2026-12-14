@@ -1,0 +1,1156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Tidefall Tactics</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%23ff8c42'/%3E%3C/svg%3E">
+<style>
+  html,body{margin:0;padding:0;background:#06222b;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:Georgia,'Times New Roman',serif}
+  canvas{display:block;width:min(100vw,177.78vh);height:auto;touch-action:none;cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1280" height="720"></canvas>
+<script>
+'use strict';
+// ============================================================
+// TIDEFALL TACTICS — a turn-based tactics campaign on a drowning
+// archipelago. The tide itself is a combatant: every round the
+// sea rises or falls, shallows become deep water, drowned causeways
+// surface, and high reef is the only safe ground. Allies standing
+// beside your target LINK their strikes into yours.
+// Art direction: deep teal sea, warm sand, coral-orange accents,
+// pearl-white type. Everything is drawn and synthesised in code.
+// ============================================================
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const COLS = 10, ROWS = 8, TILE = 72, BX = 34, BY = 98;
+const PX = 786; // side panel x
+
+const qs = new URLSearchParams(location.search);
+const SHOT = qs.get('shot') || '';
+let seed = parseInt(qs.get('seed') || '0', 10) || 0;
+function rng(){ seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; }
+function rand(a,b){ return a + rng() * (b - a); }
+function irand(a,b){ return Math.floor(rand(a, b + 1)); }
+function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+function manhattan(a,b){ return Math.abs(a.x-b.x) + Math.abs(a.y-b.y); }
+const key = (x,y)=> x + ',' + y;
+
+// ---------- terrain ----------
+// . sand   ~ shallow   W deep water   ^ reef (high)   T palm grove
+// + tide shrine        # black rock (blocked)
+const TERRAIN = {
+  '.':{name:'Sand',        cost:1, def:0, avo:0},
+  '~':{name:'Shallows',    cost:2, def:-1, avo:0},
+  'W':{name:'Deep water',  cost:99, def:0, avo:0},
+  '^':{name:'Reef (high)', cost:2, def:1, avo:5},
+  'T':{name:'Palm grove',  cost:2, def:2, avo:15},
+  '+':{name:'Tide shrine', cost:1, def:1, avo:0},
+  '#':{name:'Black rock',  cost:99, def:0, avo:0},
+};
+// Tide levels 0 low, 1 mid, 2 high. The sea breathes: 0,1,2,1,0...
+const TIDE_SEQ = [0,1,2,1];
+const TIDE_NAME = ['LOW TIDE','RISING TIDE','HIGH TIDE','FALLING TIDE'];
+function tideLevel(){ return TIDE_SEQ[(G.round - 1) % 4]; }
+function nextTideLevel(){ return TIDE_SEQ[G.round % 4]; }
+function tileAt(x,y){ return G.map[y][x]; }
+// What a tile behaves as under the current tide.
+function effTile(x,y){
+  const t = tileAt(x,y), lv = tideLevel();
+  if (t === 'W' && lv === 0) return '~';        // causeway surfaces
+  if (t === '~' && lv === 2) return 'W';        // shallows drown
+  return t;
+}
+function moveCost(x,y){ return TERRAIN[effTile(x,y)].cost; }
+function isHigh(x,y){ return tileAt(x,y) === '^'; }
+
+// ---------- classes ----------
+const CLASSES = {
+  spear:  {label:'Spearwarden', hp:27, atk:9,  def:5, mov:4, rmin:1, rmax:1, hit:92, color:'#ff8c42', dark:'#c65a1e', weapon:'spear',
+           skill:'Bulwark', skillCd:3, skillText:'+4 DEF to self and adjacent allies for 1 round'},
+  corsair:{label:'Corsair',     hp:21, atk:8,  def:3, mov:6, rmin:1, rmax:1, hit:96, color:'#ffd166', dark:'#c79a2e', weapon:'dagger',
+           skill:'Flurry', skillCd:3, skillText:'Strike a foe twice at 65% power'},
+  archer: {label:'Reef Archer', hp:20, atk:8,  def:2, mov:5, rmin:2, rmax:3, hit:90, color:'#7bd88f', dark:'#3f9e57', weapon:'bow',
+           skill:'Shell Rain', skillCd:4, skillText:'6 damage to a foe and its neighbours (ignores DEF)'},
+  tide:   {label:'Tidecaller',  hp:19, atk:10, def:2, mov:4, rmin:1, rmax:2, hit:88, color:'#4cc9f0', dark:'#1d7fa8', weapon:'staff',
+           skill:'Surge', skillCd:4, skillText:'8 damage ignoring DEF and shove the foe 1 tile'},
+  medic:  {label:'Shell Medic', hp:21, atk:5,  def:3, mov:5, rmin:1, rmax:2, hit:92, color:'#f6f1e7', dark:'#b8a888', weapon:'conch',
+           skill:'Mend', skillCd:2, skillText:'Heal the most wounded ally within 3 for 13'},
+  raider: {label:'Drowned Raider', hp:20, atk:8, def:3, mov:5, rmin:1, rmax:1, hit:88, color:'#9d6bc9', dark:'#5e3a86', weapon:'axe'},
+  brute:  {label:'Brine Brute',    hp:32, atk:11,def:4, mov:4, rmin:1, rmax:1, hit:82, color:'#c94f6d', dark:'#7e2a40', weapon:'club'},
+  sniper: {label:'Reef Sniper',    hp:18, atk:8, def:2, mov:5, rmin:2, rmax:3, hit:90, color:'#6bc9a8', dark:'#357a5e', weapon:'bow'},
+  hexer:  {label:'Mire Hexer',     hp:18, atk:9, def:2, mov:4, rmin:1, rmax:2, hit:86, color:'#b565d8', dark:'#6d3491', weapon:'staff'},
+  mender: {label:'Mire Mender',    hp:19, atk:5, def:3, mov:5, rmin:1, rmax:2, hit:88, color:'#d8b565', dark:'#8f7434', weapon:'conch'},
+  boss:   {label:'Captain Vesskar',hp:42, atk:12,def:6, mov:4, rmin:1, rmax:2, hit:90, color:'#e63946', dark:'#8f1d29', weapon:'trident'},
+};
+
+// ---------- campaign maps ----------
+const MAPS = [
+  { name:'I. The Drowned Causeway', par:7,
+    brief:'Cross at low tide. Hold the reef when the sea returns.',
+    grid:[
+      '....TT....',
+      '.^^....^^.',
+      '.^^.~~.^^.',
+      '...~WW~...',
+      'T..~WW~..T',
+      '....~~....',
+      '.T..++..T.',
+      '....##....',
+    ],
+    heroes:[[1,6],[3,7],[0,7],[6,7],[8,6]],
+    foes:[['raider',2,1],['raider',7,1],['sniper',8,2],['hexer',5,0],['brute',5,3],['raider',4,2]],
+  },
+  { name:'II. Palm Ambush', par:8,
+    brief:'Groves hide blades. Link your strikes, watch the shallows.',
+    grid:[
+      'TT..~~..TT',
+      'T.^^~~^^.T',
+      '...~WW~...',
+      '.T.~WW~.T.',
+      '.T..~~..T.',
+      '^^..++..^^',
+      '^^.T..T.^^',
+      '....##....',
+    ],
+    heroes:[[1,6],[3,7],[0,7],[6,7],[8,6]],
+    foes:[['raider',1,1],['corsairE',8,1],['sniper',0,2],['sniper',9,2],['hexer',5,1],['mender',4,0],['brute',5,4],['raider',4,3]],
+  },
+  { name:'III. Vesskar\'s Reef', par:9,
+    brief:'The Captain holds the high reef. Drown his guard first.',
+    grid:[
+      '^^..++..^^',
+      '^^.####.^^',
+      '...#WW#...',
+      'T..~WW~..T',
+      '.T.~WW~.T.',
+      '...~~~~...',
+      '.^^.++.^^.',
+      '....##....',
+    ],
+    heroes:[[1,6],[3,7],[0,7],[6,7],[8,6]],
+    foes:[['boss',5,0],['hexer',3,0],['mender',6,0],['brute',2,3],['brute',7,3],['sniper',0,1],['sniper',9,1],['raider',4,4],['raider',5,4]],
+  },
+];
+CLASSES.corsairE = {label:'Wreck Corsair', hp:20, atk:8, def:3, mov:6, rmin:1, rmax:1, hit:94, color:'#e0a458', dark:'#96682a', weapon:'dagger'};
+
+const HERO_DEFS = [
+  {cls:'spear',   name:'Mara'},
+  {cls:'corsair', name:'Juno'},
+  {cls:'archer',  name:'Toma'},
+  {cls:'tide',    name:'Ilsa'},
+  {cls:'medic',   name:'Sana'},
+];
+
+// ---------- game state ----------
+const G = {
+  screen:'title', mapIdx:0, map:null, units:[], round:1, phase:'player',
+  selected:null, reachable:new Map(), hover:null, skillMode:false,
+  busy:false, score:0, kills:0, banner:null, bannerT:0, shake:0,
+  particles:[], floaters:[], links:[], log:[], cursor:{x:1,y:6},
+  stars:0, muted:false, time:0, fade:0, heroCarry:null, message:'',
+};
+let uid = 1;
+function makeUnit(cls, name, side, x, y, carry){
+  const c = CLASSES[cls];
+  const u = { id:uid++, cls, name, side, x, y, px:x, py:y,
+    maxhp:c.hp, hp:c.hp, atk:c.atk, def:c.def, mov:c.mov,
+    rmin:c.rmin, rmax:c.rmax, hit:c.hit, level:1, xp:0,
+    acted:false, moved:false, cd:0, guard:0, flash:0, dead:false, bob:rand(0,6.28) };
+  if (carry){ u.level = carry.level; u.xp = carry.xp;
+    u.maxhp += (carry.level-1)*3; u.atk += carry.level-1;
+    u.def += Math.floor((carry.level-1)/2);
+    u.hp = clamp(carry.hp + Math.round(u.maxhp*0.35), 1, u.maxhp);
+  }
+  return u;
+}
+function loadMap(idx){
+  const m = MAPS[idx];
+  G.mapIdx = idx; G.map = m.grid.map(r=>r.split(''));
+  G.round = 1; G.phase = 'player'; G.selected = null; G.skillMode = false;
+  G.reachable = new Map(); G.particles = []; G.floaters = []; G.links = [];
+  G.units = [];
+  HERO_DEFS.forEach((h,i)=>{
+    const carry = G.heroCarry ? G.heroCarry[i] : null;
+    G.units.push(makeUnit(h.cls, h.name, 'hero', m.heroes[i][0], m.heroes[i][1], carry));
+  });
+  m.foes.forEach(f=>{
+    const u = makeUnit(f[0], CLASSES[f[0]].label, 'foe', f[1], f[2]);
+    if (idx === 2 && f[0] !== 'boss'){ u.hp += 3; u.maxhp += 3; }
+    if (idx === 1){ u.hp += 2; u.maxhp += 2; }
+    G.units.push(u);
+  });
+  G.log = [m.name, m.brief];
+  showBanner(m.name, m.brief);
+}
+function heroes(){ return G.units.filter(u=>u.side==='hero' && !u.dead); }
+function foes(){ return G.units.filter(u=>u.side==='foe' && !u.dead); }
+function unitAt(x,y){ return G.units.find(u=>!u.dead && u.x===x && u.y===y) || null; }
+function inBoard(x,y){ return x>=0 && y>=0 && x<COLS && y<ROWS; }
+function logMsg(s){ G.log.unshift(s); G.log = G.log.slice(0,5); }
+function showBanner(title, sub){ G.banner = {title, sub:sub||''}; G.bannerT = 2.2; }
+
+// ---------- movement (Dijkstra over tide-aware terrain cost) ----------
+function reachableTiles(u){
+  const dist = new Map(), prev = new Map();
+  const start = key(u.x,u.y);
+  dist.set(start, 0);
+  const open = [[0,u.x,u.y]];
+  while (open.length){
+    open.sort((a,b)=>a[0]-b[0]);
+    const [d,x,y] = open.shift();
+    if (d > dist.get(key(x,y))) continue;
+    for (const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx, ny=y+dy;
+      if (!inBoard(nx,ny)) continue;
+      const occ = unitAt(nx,ny);
+      if (occ && occ.side !== u.side) continue;      // cannot pass foes
+      const c = moveCost(nx,ny);
+      if (c >= 99) continue;
+      const nd = d + c;
+      if (nd > u.mov) continue;
+      if (nd < (dist.get(key(nx,ny)) ?? 999)){
+        dist.set(key(nx,ny), nd); prev.set(key(nx,ny), key(x,y));
+        open.push([nd,nx,ny]);
+      }
+    }
+  }
+  // cannot stop on an occupied tile
+  for (const k of [...dist.keys()]){
+    const [x,y] = k.split(',').map(Number);
+    const occ = unitAt(x,y);
+    if (occ && occ !== u) dist.delete(k);
+  }
+  return {dist, prev};
+}
+function pathTo(reach, x, y){
+  const path = []; let k = key(x,y);
+  if (!reach.dist.has(k)) return path;
+  while (k){ const [px,py]=k.split(',').map(Number); path.unshift({x:px,y:py}); k = reach.prev.get(k); }
+  return path;
+}
+function targetsFrom(u, x, y){
+  return G.units.filter(t=>!t.dead && t.side!==u.side &&
+    manhattan({x,y},t) >= u.rmin && manhattan({x,y},t) <= u.rmax);
+}
+// LINK: allies of the attacker standing beside the target add +1 each.
+function linkBonus(attacker, target){
+  return G.units.filter(a=>!a.dead && a.side===attacker.side && a!==attacker &&
+    manhattan(a,target)===1).length;
+}
+function forecast(att, def){
+  const terr = TERRAIN[effTile(def.x,def.y)];
+  const highBonus = (isHigh(att.x,att.y) && !isHigh(def.x,def.y)) ? 2 : 0;
+  const link = linkBonus(att, def);
+  const dmg = Math.max(1, att.atk + highBonus + link - def.def - (def.guard||0) - terr.def);
+  const hit = clamp(att.hit + (isHigh(att.x,att.y)?10:0) - terr.avo, 30, 100);
+  const canCounter = !def.dead && manhattan(att,def) >= def.rmin && manhattan(att,def) <= def.rmax;
+  let counter = 0, counterHit = 0;
+  if (canCounter){
+    const at = TERRAIN[effTile(att.x,att.y)];
+    counter = Math.max(1, def.atk + linkBonus(def,att) - att.def - (att.guard||0) - at.def);
+    counterHit = clamp(def.hit - at.avo, 30, 100);
+  }
+  return {dmg, hit, link, highBonus, counter, counterHit, canCounter,
+          kills: dmg >= def.hp};
+}
+
+// ---------- effects ----------
+function burst(x, y, color, n, speed){
+  for (let i=0;i<n;i++){
+    const a = rand(0,6.283), s = rand(speed*0.3, speed);
+    G.particles.push({x:BX+(x+0.5)*TILE, y:BY+(y+0.45)*TILE,
+      vx:Math.cos(a)*s, vy:Math.sin(a)*s-40, life:rand(0.35,0.8), t:0,
+      color, r:rand(2,5)});
+  }
+}
+function floater(x, y, text, color, big){
+  G.floaters.push({x:BX+(x+0.5)*TILE, y:BY+y*TILE+6, text, color, t:0, big:!!big});
+}
+function sleep(ms){ return new Promise(r=>setTimeout(r, SHOT?0:ms)); }
+async function animateMove(u, path){
+  for (const step of path.slice(1)){
+    const sx=u.px, sy=u.py;
+    for (let i=1;i<=6;i++){ u.px = sx+(step.x-sx)*i/6; u.py = sy+(step.y-sy)*i/6 - Math.sin(i/6*Math.PI)*0.12; await sleep(26); }
+    u.x=step.x; u.y=step.y; u.px=step.x; u.py=step.y;
+    if (effTile(u.x,u.y)==='~') burst(u.x,u.y,'#9be7ff',5,70);
+    sfx('step');
+  }
+}
+function gainXp(u, amt){
+  if (u.side!=='hero' || u.dead) return;
+  u.xp += amt;
+  while (u.xp >= 100){
+    u.xp -= 100; u.level++; u.maxhp += 3; u.hp = Math.min(u.maxhp, u.hp+6);
+    u.atk += 1; if (u.level%2===0) u.def += 1;
+    floater(u.x,u.y,'LEVEL '+u.level+'!','#ffd166',true);
+    burst(u.x,u.y,'#ffd166',26,150); sfx('level');
+    logMsg(u.name+' reached level '+u.level+'!');
+  }
+}
+function dealDamage(att, def, dmg, opts){
+  opts = opts||{};
+  def.hp -= dmg; def.flash = 0.25;
+  floater(def.x, def.y, (opts.miss?'MISS':'-'+dmg), opts.miss?'#cfe8ef':'#ff6b5e', dmg>=10);
+  burst(def.x, def.y, opts.color||'#ffb59e', opts.miss?4:16, 150);
+  if (dmg>=10) G.shake = Math.max(G.shake, 5);
+  if (def.hp <= 0 && !def.dead){
+    def.dead = true; def.hp = 0;
+    burst(def.x, def.y, CLASSES[def.cls].color, 34, 210);
+    floater(def.x, def.y, 'DOWN!', '#ffd166', true);
+    sfx('down');
+    if (def.side==='foe'){ G.kills++; G.score += 120; if (att) gainXp(att, 40); }
+    logMsg(def.name+' is down!');
+  } else if (att && !opts.miss) gainXp(att, 15);
+}
+async function strike(att, def, mult, ignoreDef){
+  // draw link chains first — the signature visual
+  G.links = G.units.filter(a=>!a.dead && a.side===att.side && a!==att && manhattan(a,def)===1)
+                   .map(a=>({a, b:def, t:0}));
+  if (G.links.length) sfx('link');
+  await sleep(180);
+  const f = forecast(att, def);
+  let dmg = ignoreDef ? Math.round(att.atk*(mult||1)) :
+            Math.max(1, Math.round(f.dmg*(mult||1)));
+  const hitRoll = rng()*100;
+  sfx(att.rmax>1 ? 'shoot' : 'slash');
+  att.lunge = {x:def.x, y:def.y, t:0.22};
+  await sleep(140);
+  if (hitRoll <= f.hit || ignoreDef) dealDamage(att, def, dmg, {color:CLASSES[att.cls].color});
+  else { floater(def.x,def.y,'MISS','#cfe8ef'); sfx('miss'); }
+  G.links = [];
+  await sleep(260);
+  return f;
+}
+async function doAttack(att, def){
+  const f = await strike(att, def, 1, false);
+  if (!def.dead && f.canCounter && !att.dead){
+    await sleep(160);
+    const cf = forecast(def, att);
+    sfx('slash'); def.lunge = {x:att.x,y:att.y,t:0.22};
+    await sleep(140);
+    if (rng()*100 <= cf.hit) dealDamage(def, att, cf.dmg, {});
+    else floater(att.x,att.y,'MISS','#cfe8ef');
+    await sleep(240);
+  }
+  att.acted = true;
+  checkEnd();
+}
+async function doSkill(u, target){
+  const c = CLASSES[u.cls];
+  u.cd = c.skillCd; u.acted = true; G.skillMode = false;
+  logMsg(u.name+' uses '+c.skill+'!');
+  if (u.cls==='spear'){
+    for (const a of G.units.filter(a=>!a.dead && a.side==='hero' && manhattan(a,u)<=1)){
+      a.guard = 4; burst(a.x,a.y,'#ffd9a0',12,90); floater(a.x,a.y,'+4 DEF','#ffd9a0');
+    }
+    sfx('guard'); await sleep(420);
+  } else if (u.cls==='corsair' && target){
+    await strike(u, target, 0.65, false);
+    if (!target.dead) await strike(u, target, 0.65, false);
+  } else if (u.cls==='archer' && target){
+    sfx('rain');
+    const cells = [{x:target.x,y:target.y},...[[1,0],[-1,0],[0,1],[0,-1]]
+      .map(d=>({x:target.x+d[0],y:target.y+d[1]})).filter(p=>inBoard(p.x,p.y))];
+    for (const p of cells){ burst(p.x,p.y,'#ffe9b8',14,170); }
+    G.shake = Math.max(G.shake,4); await sleep(240);
+    for (const p of cells){ const t=unitAt(p.x,p.y);
+      if (t && t.side==='foe') dealDamage(u,t,6,{color:'#ffe9b8'}); }
+    await sleep(300);
+  } else if (u.cls==='tide' && target){
+    sfx('surge'); burst(target.x,target.y,'#4cc9f0',30,230); G.shake=6;
+    dealDamage(u, target, 8, {color:'#4cc9f0'});
+    if (!target.dead){
+      const dx = Math.sign(target.x-u.x), dy = Math.sign(target.y-u.y);
+      const nx = target.x+dx, ny = target.y+dy;
+      if (inBoard(nx,ny) && !unitAt(nx,ny) && moveCost(nx,ny)<99){
+        target.x=nx; target.y=ny; target.px=nx; target.py=ny;
+        floater(nx,ny,'SHOVED','#4cc9f0');
+      }
+    }
+    await sleep(380);
+  } else if (u.cls==='medic'){
+    const wounded = heroes().filter(a=>manhattan(a,u)<=3 && a.hp<a.maxhp)
+      .sort((a,b)=>(a.hp/a.maxhp)-(b.hp/b.maxhp))[0] || u;
+    const amt = Math.min(13, wounded.maxhp-wounded.hp);
+    wounded.hp += amt; floater(wounded.x,wounded.y,'+'+amt,'#8ff0b3',true);
+    burst(wounded.x,wounded.y,'#8ff0b3',22,110); sfx('heal'); gainXp(u,20);
+    await sleep(420);
+  }
+  checkEnd();
+}
+
+// ---------- turn flow ----------
+function select(u){
+  G.selected = u; G.skillMode = false;
+  G.reachable = (u && !u.moved && !u.acted) ? reachableTiles(u) : {dist:new Map(),prev:new Map()};
+  if (u) sfx('select');
+}
+async function playerMove(u, x, y){
+  G.busy = true;
+  u.undo = {x:u.x, y:u.y};
+  await animateMove(u, pathTo(G.reachable, x, y));
+  u.moved = true; G.reachable = {dist:new Map(),prev:new Map()};
+  G.busy = false;
+  if (!targetsFrom(u,u.x,u.y).length && u.cd>0) { /* still may wait/skill */ }
+}
+async function endPlayerTurn(){
+  if (G.busy || G.phase!=='player' || G.screen!=='battle') return;
+  G.selected = null; G.skillMode = false;
+  G.phase = 'enemy'; showBanner('ENEMY PHASE','The drowned host moves…'); sfx('enemy');
+  await sleep(750);
+  for (const e of foes()){
+    if (G.screen!=='battle') return;
+    await enemyAct(e);
+    await sleep(160);
+  }
+  if (G.screen!=='battle') return;
+  G.round++;
+  // tide turns; anyone caught in newly-deep water is battered
+  const lv = tideLevel();
+  showBanner(TIDE_NAME[lv], lv===2 ? 'The shallows drown — seek high reef!'
+                    : lv===0 ? 'Causeways surface from the deep!'
+                    : 'The sea breathes…');
+  sfx('tide');
+  for (const u of G.units.filter(u=>!u.dead)){
+    if (effTile(u.x,u.y)==='W' && tileAt(u.x,u.y)==='~'){
+      floater(u.x,u.y,'TIDE -3','#4cc9f0',true); burst(u.x,u.y,'#4cc9f0',18,160);
+      u.hp -= 3; if (u.hp<=0){ u.dead=true; u.hp=0; logMsg(u.name+' was taken by the tide!'); }
+    }
+    if (tileAt(u.x,u.y)==='+'){ const h=Math.min(5,u.maxhp-u.hp);
+      if (h>0){ u.hp+=h; floater(u.x,u.y,'+'+h,'#8ff0b3'); } }
+    u.acted=false; u.moved=false; u.guard=0; if (u.cd>0) u.cd--;
+  }
+  G.phase='player'; checkEnd();
+  if (G.screen==='battle'){ showBanner('ROUND '+G.round, TIDE_NAME[lv]+' — your move'); sfx('turn'); }
+}
+async function enemyAct(e){
+  if (e.dead) return;
+  // menders heal first
+  if (e.cls==='mender'){
+    const hurt = foes().filter(a=>a!==e && a.hp<a.maxhp*0.75 && manhattan(a,e)<=4)
+      .sort((a,b)=>(a.hp/a.maxhp)-(b.hp/b.maxhp))[0];
+    if (hurt){
+      const reach = reachableTiles(e);
+      let best={x:e.x,y:e.y}, bs=1e9;
+      for (const k of reach.dist.keys()){ const [x,y]=k.split(',').map(Number);
+        const d=manhattan({x,y},hurt); if (d<bs){bs=d;best={x,y};} }
+      if (best.x!==e.x||best.y!==e.y) await animateMove(e, pathTo(reach,best.x,best.y));
+      if (manhattan(e,hurt)<=3){ const amt=Math.min(11,hurt.maxhp-hurt.hp);
+        hurt.hp+=amt; floater(hurt.x,hurt.y,'+'+amt,'#8ff0b3',true);
+        burst(hurt.x,hurt.y,'#8ff0b3',18,110); sfx('heal'); await sleep(380); return; }
+    }
+  }
+  const reach = reachableTiles(e);
+  let best=null;
+  for (const k of reach.dist.keys()){
+    const [x,y]=k.split(',').map(Number);
+    const terr = TERRAIN[effTile(x,y)];
+    let tileScore = terr.def*3 + terr.avo*0.15 + (isHigh(x,y)?6:0);
+    if (tileAt(x,y)==='~' && nextTideLevel()===2) tileScore -= 26; // flee drowning shallows
+    const nearest = Math.min(...heroes().map(h=>manhattan({x,y},h)), 99);
+    tileScore -= nearest*1.4;
+    for (const h of heroes()){
+      const d = manhattan({x,y},h);
+      if (d<e.rmin || d>e.rmax) continue;
+      const ghost = {...e, x, y};
+      const f = forecast(ghost, h);
+      let s = tileScore + f.dmg*4 + f.hit*0.12 + (f.kills?90:0)
+            + (h.maxhp-h.hp)*0.7 - f.counter*2.2;
+      if (h.cls==='medic'||h.cls==='tide'||h.cls==='archer') s += 9; // hunt squishies
+      if (!best || s>best.s) best = {s,x,y,target:h};
+    }
+    if (!best || tileScore>best.s) { if (!best || !best.target) best={s:tileScore,x,y,target:null}; }
+  }
+  if (!best) return;
+  if (best.x!==e.x || best.y!==e.y) await animateMove(e, pathTo(reach,best.x,best.y));
+  e.moved = true;
+  if (best.target && !best.target.dead &&
+      manhattan(e,best.target)>=e.rmin && manhattan(e,best.target)<=e.rmax){
+    await doAttack(e, best.target);
+  }
+  e.acted = true;
+}
+function checkEnd(){
+  if (G.screen!=='battle') return;
+  if (!foes().length){
+    const par = MAPS[G.mapIdx].par;
+    G.stars = G.round<=par ? 3 : G.round<=par+3 ? 2 : 1;
+    G.score += 300 + G.stars*150 + heroes().reduce((s,h)=>s+h.hp,0)*2;
+    G.heroCarry = HERO_DEFS.map((h,i)=>{
+      const u = G.units.find(u=>u.side==='hero' && u.cls===h.cls);
+      return {level:u.level, xp:u.xp, hp:Math.max(1,u.hp)};
+    });
+    G.screen = G.mapIdx>=MAPS.length-1 ? 'campaign' : 'victory';
+    sfx('victory');
+  } else if (!heroes().length){
+    G.screen='defeat'; sfx('defeat');
+  }
+}
+function startCampaign(){
+  G.score=0; G.kills=0; G.heroCarry=null; seed = seed||7;
+  loadMap(0); G.screen='battle';
+}
+
+// ---------- audio (all synthesised, no files) ----------
+let AC=null, master=null;
+function audio(){
+  if (!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)();
+    master = AC.createGain(); master.gain.value = 0.5; master.connect(AC.destination);
+  }catch(e){} }
+  if (AC && AC.state==='suspended') AC.resume();
+  return AC;
+}
+function tone(f0,f1,dur,type,vol,when){
+  if (G.muted || !audio()) return;
+  const t = AC.currentTime + (when||0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type||'sine'; o.frequency.setValueAtTime(f0,t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30,f1), t+dur);
+  g.gain.setValueAtTime(vol||0.18,t);
+  g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t+dur+0.02);
+}
+function noiseHit(dur,vol,freq){
+  if (G.muted || !audio()) return;
+  const n = Math.floor(AC.sampleRate*dur), buf = AC.createBuffer(1,n,AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i=0;i<n;i++) d[i]=(Math.random()*2-1)*(1-i/n);
+  const src=AC.createBufferSource(); src.buffer=buf;
+  const f=AC.createBiquadFilter(); f.type='bandpass'; f.frequency.value=freq||1200;
+  const g=AC.createGain(); g.gain.value=vol||0.2;
+  src.connect(f); f.connect(g); g.connect(master); src.start();
+}
+function sfx(name){
+  if (SHOT) return;
+  switch(name){
+    case 'select': tone(660,880,0.08,'sine',0.08); break;
+    case 'step': noiseHit(0.05,0.05,500); break;
+    case 'slash': noiseHit(0.14,0.22,2400); tone(320,90,0.14,'sawtooth',0.07); break;
+    case 'shoot': tone(1200,300,0.16,'triangle',0.12); noiseHit(0.08,0.1,3000); break;
+    case 'miss': tone(500,240,0.12,'sine',0.07); break;
+    case 'link': tone(880,1320,0.14,'sine',0.1); tone(1320,1760,0.16,'sine',0.08,0.07); break;
+    case 'heal': [523,659,784].forEach((f,i)=>tone(f,f,0.22,'sine',0.1,i*0.08)); break;
+    case 'guard': tone(196,196,0.25,'triangle',0.16); tone(294,294,0.25,'triangle',0.1,0.05); break;
+    case 'rain': for(let i=0;i<6;i++) noiseHit(0.1,0.1,1800+i*300); break;
+    case 'surge': noiseHit(0.45,0.28,700); tone(140,420,0.4,'sine',0.14); break;
+    case 'down': tone(392,98,0.45,'triangle',0.18); noiseHit(0.3,0.16,600); break;
+    case 'level': [523,659,784,1046].forEach((f,i)=>tone(f,f,0.2,'triangle',0.12,i*0.09)); break;
+    case 'turn': tone(440,660,0.14,'triangle',0.1); break;
+    case 'enemy': tone(220,165,0.3,'triangle',0.12); break;
+    case 'tide': noiseHit(0.8,0.16,500); tone(98,147,0.8,'sine',0.1); break;
+    case 'victory': [523,659,784,1046,1318].forEach((f,i)=>tone(f,f,0.32,'triangle',0.13,i*0.13)); break;
+    case 'defeat': [392,330,262,196].forEach((f,i)=>tone(f,f*0.97,0.4,'triangle',0.12,i*0.18)); break;
+  }
+}
+
+// ---------- drawing helpers ----------
+function rr(x,y,w,h,r){ ctx.beginPath(); ctx.roundRect(x,y,w,h,r); }
+function text(s,x,y,size,color,align,weight){
+  ctx.font = (weight||'bold')+' '+size+'px Georgia, serif';
+  ctx.textAlign = align||'left'; ctx.textBaseline='middle';
+  ctx.fillStyle = color; ctx.fillText(s,x,y);
+}
+function hash(x,y){ let n = (x*374761393 + y*668265263) ^ 0x5bf03635;
+  n = (n ^ (n>>13)) * 1274126177; return ((n ^ (n>>16))>>>0)/4294967296; }
+
+const TILE_COLORS = {
+  '.':['#e8cf9a','#dfc184'], '~':['#3fa7c4','#2f8fab'], 'W':['#14607e','#0d4c66'],
+  '^':['#8a9a7b','#75855f'], 'T':['#dcc48d','#cdb278'], '+':['#f2dfae','#e6cd8d'],
+  '#':['#3c4653','#2c343f'],
+};
+function drawTile(x,y){
+  const px=BX+x*TILE, py=BY+y*TILE, raw=tileAt(x,y), eff=effTile(x,y);
+  const cols=TILE_COLORS[eff];
+  ctx.fillStyle = (x+y)%2 ? cols[0] : cols[1];
+  ctx.fillRect(px,py,TILE,TILE);
+  const h1=hash(x,y), h2=hash(y,x+9);
+  if (eff==='~' || eff==='W'){
+    ctx.strokeStyle='rgba(255,255,255,0.35)'; ctx.lineWidth=2;
+    for (let i=0;i<3;i++){
+      const wy=py+14+i*22+Math.sin(G.time*1.6+x+i*2)*2.5;
+      ctx.beginPath();
+      ctx.moveTo(px+8+h1*14,wy);
+      ctx.quadraticCurveTo(px+TILE/2,wy-5,px+TILE-8-h2*12,wy);
+      ctx.stroke();
+    }
+    if (raw==='W' && tideLevel()===0){ // surfaced causeway stones
+      ctx.fillStyle='rgba(232,207,154,0.75)';
+      ctx.beginPath(); ctx.ellipse(px+TILE/2,py+TILE/2,24,15,0.3,0,6.29); ctx.fill();
+    }
+  } else {
+    ctx.fillStyle='rgba(190,150,80,0.20)';
+    ctx.beginPath(); ctx.ellipse(px+14+h1*44,py+14+h2*44,17,9,h1*3,0,6.29); ctx.fill();
+    ctx.fillStyle='rgba(120,90,40,0.20)';
+    for (let i=0;i<4;i++){ ctx.beginPath();
+      ctx.arc(px+10+hash(x*4+i,y)*52, py+10+hash(x,y*4+i)*52, 2.2, 0, 6.29); ctx.fill(); }
+    if (h1>0.62){ // beach grass tuft
+      ctx.strokeStyle='#5f9e57'; ctx.lineWidth=2.4; ctx.lineCap='round';
+      const gx=px+12+h2*46, gy=py+TILE-12;
+      for (let i=-1;i<=1;i++){ ctx.beginPath(); ctx.moveTo(gx,gy);
+        ctx.quadraticCurveTo(gx+i*5,gy-9,gx+i*9,gy-15); ctx.stroke(); }
+      ctx.lineCap='butt';
+    }
+    if (h2>0.78){ ctx.fillStyle='#fff3d6'; // shell
+      ctx.beginPath(); ctx.arc(px+16+h1*40,py+18+h2*36,4,Math.PI,6.29); ctx.fill(); }
+  }
+  // foam where water meets land
+  if (eff==='~' || eff==='W'){
+    ctx.strokeStyle='rgba(255,255,255,0.55)'; ctx.lineWidth=3;
+    const land=(nx,ny)=>inBoard(nx,ny) && !['~','W'].includes(effTile(nx,ny));
+    ctx.beginPath();
+    if (land(x,y-1)){ ctx.moveTo(px,py+2); ctx.lineTo(px+TILE,py+2); }
+    if (land(x,y+1)){ ctx.moveTo(px,py+TILE-2); ctx.lineTo(px+TILE,py+TILE-2); }
+    if (land(x-1,y)){ ctx.moveTo(px+2,py); ctx.lineTo(px+2,py+TILE); }
+    if (land(x+1,y)){ ctx.moveTo(px+TILE-2,py); ctx.lineTo(px+TILE-2,py+TILE); }
+    ctx.stroke();
+  }
+  if (raw==='^'){
+    // coral reef rocks, not a tent: layered boulders with coral tips
+    ctx.fillStyle='#7c8b6a';
+    ctx.beginPath(); ctx.ellipse(px+24,py+TILE-18,20,15,0,0,6.29); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(px+48,py+TILE-22,18,19,0,0,6.29); ctx.fill();
+    ctx.fillStyle='#93a87c';
+    ctx.beginPath(); ctx.ellipse(px+40,py+TILE-32,17,15,0,0,6.29); ctx.fill();
+    ctx.fillStyle='#ff9e7a';
+    for (let i=0;i<5;i++){ ctx.beginPath();
+      ctx.arc(px+18+hash(x+i,y)*38, py+TILE-16-hash(x,y+i)*26, 3.2, 0, 6.29); ctx.fill(); }
+    text('▲',px+TILE-11,py+12,11,'#f6f1e7','center');
+  }
+  if (raw==='T' && eff!=='W'){
+    ctx.strokeStyle='#7a5a33'; ctx.lineWidth=5;
+    ctx.beginPath(); ctx.moveTo(px+TILE/2,py+TILE-12);
+    ctx.quadraticCurveTo(px+TILE/2+6,py+TILE/2,px+TILE/2+12,py+22); ctx.stroke();
+    ctx.strokeStyle='#2e8b57'; ctx.lineWidth=4; ctx.lineCap='round';
+    for (let i=0;i<6;i++){ const a=-0.4-i*0.5;
+      ctx.beginPath(); ctx.moveTo(px+TILE/2+12,py+22);
+      ctx.quadraticCurveTo(px+TILE/2+12+Math.cos(a)*20,py+22+Math.sin(a)*14-6,
+        px+TILE/2+12+Math.cos(a)*30,py+22+Math.sin(a)*20+8); ctx.stroke(); }
+    ctx.lineCap='butt';
+  }
+  if (raw==='+'){
+    ctx.strokeStyle='#c98a2d'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.arc(px+TILE/2,py+TILE/2,17,0,6.29); ctx.stroke();
+    ctx.beginPath(); ctx.arc(px+TILE/2,py+TILE/2,10,G.time,G.time+4.2); ctx.stroke();
+    text('✦',px+TILE/2,py+TILE/2,15,'#c98a2d','center');
+  }
+  if (raw==='#'){
+    ctx.fillStyle='#454f5c';
+    ctx.beginPath(); ctx.moveTo(px+10,py+TILE-8); ctx.lineTo(px+22,py+16);
+    ctx.lineTo(px+44,py+8); ctx.lineTo(px+TILE-10,py+TILE-8); ctx.closePath(); ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,0.14)';
+    ctx.beginPath(); ctx.moveTo(px+22,py+16); ctx.lineTo(px+44,py+8);
+    ctx.lineTo(px+40,py+TILE-8); ctx.lineTo(px+24,py+TILE-8); ctx.closePath(); ctx.fill();
+  }
+  ctx.strokeStyle='rgba(6,34,43,0.22)'; ctx.lineWidth=1;
+  ctx.strokeRect(px+0.5,py+0.5,TILE-1,TILE-1);
+}
+function drawWeapon(u,cx,cy,s,color){
+  ctx.strokeStyle=color; ctx.fillStyle=color; ctx.lineWidth=3.4*s; ctx.lineCap='round';
+  const w=CLASSES[u.cls].weapon;
+  ctx.beginPath();
+  if (w==='spear'||w==='trident'){ ctx.moveTo(cx+13*s,cy+16*s); ctx.lineTo(cx+20*s,cy-24*s);
+    ctx.moveTo(cx+20*s,cy-24*s); ctx.lineTo(cx+15*s,cy-16*s); ctx.moveTo(cx+20*s,cy-24*s); ctx.lineTo(cx+25*s,cy-16*s); }
+  else if (w==='dagger'){ ctx.moveTo(cx+13*s,cy+8*s); ctx.lineTo(cx+24*s,cy-8*s); }
+  else if (w==='axe'||w==='club'){ ctx.moveTo(cx+13*s,cy+14*s); ctx.lineTo(cx+22*s,cy-16*s);
+    ctx.moveTo(cx+22*s,cy-16*s); ctx.lineTo(cx+30*s,cy-8*s); ctx.lineTo(cx+18*s,cy-4*s); }
+  else if (w==='staff'){ ctx.moveTo(cx+14*s,cy+16*s); ctx.lineTo(cx+18*s,cy-20*s); }
+  else if (w==='bow'){ ctx.arc(cx+17*s,cy-2*s,15*s,-1.25,1.25);
+    ctx.moveTo(cx+21*s,cy-16*s); ctx.lineTo(cx+21*s,cy+12*s); }
+  else if (w==='conch'){ ctx.arc(cx+17*s,cy-4*s,7*s,0,6.29); }
+  ctx.stroke(); ctx.lineCap='butt';
+  if (w==='staff'){ ctx.beginPath(); ctx.arc(cx+18*s,cy-23*s,5*s,0,6.29);
+    ctx.fillStyle='#bdf3ff'; ctx.fill(); }
+}
+function drawUnit(u){
+  const c=CLASSES[u.cls];
+  let cx=BX+(u.px+0.5)*TILE, cy=BY+(u.py+0.52)*TILE+Math.sin(G.time*2.4+u.bob)*1.6;
+  if (u.lunge && u.lunge.t>0){
+    const k=Math.sin((0.22-u.lunge.t)/0.22*Math.PI)*0.34;
+    cx += (u.lunge.x-u.x)*TILE*k; cy += (u.lunge.y-u.y)*TILE*k;
+  }
+  // side ring
+  ctx.beginPath(); ctx.ellipse(cx,BY+(u.py+0.88)*TILE,24,8,0,0,6.29);
+  ctx.fillStyle='rgba(0,0,0,0.28)'; ctx.fill();
+  ctx.lineWidth=3; ctx.strokeStyle=u.side==='hero'?'#ff8c42':'#b565d8'; ctx.stroke();
+  const grey = u.side==='hero' && u.acted && G.phase==='player';
+  const body = u.flash>0 ? '#ffffff' : (grey?'#8b93a0':c.color);
+  const dark = grey?'#5d646e':c.dark;
+  // cloak / body
+  ctx.fillStyle=dark;
+  ctx.beginPath(); ctx.moveTo(cx-15,cy+24); ctx.quadraticCurveTo(cx-17,cy-4,cx-8,cy-12);
+  ctx.lineTo(cx+8,cy-12); ctx.quadraticCurveTo(cx+17,cy-4,cx+15,cy+24);
+  ctx.quadraticCurveTo(cx,cy+18,cx-15,cy+24); ctx.fill();
+  ctx.fillStyle=body;
+  ctx.beginPath(); ctx.moveTo(cx-11,cy+22); ctx.quadraticCurveTo(cx-12,cy-2,cx-6,cy-10);
+  ctx.lineTo(cx+6,cy-10); ctx.quadraticCurveTo(cx+12,cy-2,cx+11,cy+22);
+  ctx.quadraticCurveTo(cx,cy+16,cx-11,cy+22); ctx.fill();
+  // sash
+  ctx.strokeStyle=u.side==='hero'?'#fff3d6':'#2c1a3e'; ctx.lineWidth=4;
+  ctx.beginPath(); ctx.moveTo(cx-9,cy+2); ctx.lineTo(cx+9,cy+12); ctx.stroke();
+  // head: face first, hair cap on top, eyes visible
+  ctx.fillStyle='#f2c49b'; ctx.beginPath(); ctx.arc(cx,cy-19,9.5,0,6.29); ctx.fill();
+  ctx.fillStyle=dark; ctx.beginPath(); ctx.arc(cx,cy-22,9.5,Math.PI*1.02,Math.PI*1.98); ctx.fill();
+  ctx.fillRect(cx-9.5,cy-22,3.4,9); ctx.fillRect(cx+6.1,cy-22,3.4,9);
+  ctx.fillStyle='#26303a';
+  ctx.beginPath(); ctx.arc(cx-3.4,cy-18,1.5,0,6.29); ctx.fill();
+  ctx.beginPath(); ctx.arc(cx+3.4,cy-18,1.5,0,6.29); ctx.fill();
+  ctx.strokeStyle='#b4713f'; ctx.lineWidth=1.6;
+  ctx.beginPath(); ctx.arc(cx,cy-14.5,3.2,0.25,Math.PI-0.25); ctx.stroke();
+  if (u.cls==='boss'){ ctx.fillStyle='#ffd166';
+    for(let i=-1;i<=1;i++){ ctx.beginPath();
+      ctx.moveTo(cx+i*8-3,cy-27); ctx.lineTo(cx+i*8,cy-37); ctx.lineTo(cx+i*8+3,cy-27); ctx.fill(); } }
+  drawWeapon(u,cx,cy,1,grey?'#aab2bd':'#f6f1e7');
+  if (u.guard>0){ text('🛡',cx-19,cy-14,14,'#ffd9a0','center'); }
+  // slim hp bar floating above the head, number beside it
+  if (G.screen!=='title'){
+    const bw=38, bx=cx-bw/2, by=cy-40;
+    ctx.fillStyle='rgba(6,34,43,0.82)'; rr(bx-2,by-2,bw+22,11,4); ctx.fill();
+    ctx.fillStyle='#3a4a52'; ctx.fillRect(bx,by,bw,6);
+    const frac=clamp(u.hp/u.maxhp,0,1);
+    ctx.fillStyle=frac>0.5?'#7bd88f':frac>0.25?'#ffd166':'#ff6b5e';
+    ctx.fillRect(bx,by,bw*frac,6);
+    text(u.hp+'',bx+bw+3,by+4,11,'#ffffff','left');
+  }
+  if (u.side==='hero' && G.screen!=='title'){
+    ctx.fillStyle='#12262e'; ctx.beginPath(); ctx.arc(cx-21,cy+21,9,0,6.29); ctx.fill();
+    ctx.strokeStyle='#ffd166'; ctx.lineWidth=1.6; ctx.stroke();
+    text(u.level+'',cx-21,cy+22,11,'#ffd166','center');
+  }
+}
+
+let BUTTONS=[];
+function button(id,x,y,w,h,label,sub,enabled,accent){
+  BUTTONS.push({id,x,y,w,h,enabled:enabled!==false});
+  ctx.fillStyle = enabled===false ? 'rgba(255,255,255,0.08)' : (accent||'#ff8c42');
+  rr(x,y,w,h,10); ctx.fill();
+  if (enabled!==false){ ctx.fillStyle='rgba(255,255,255,0.22)'; rr(x,y,w,h/2,10); ctx.fill(); }
+  text(label,x+w/2,y+(sub?h/2-9:h/2),17,enabled===false?'#8fa8b0':'#12262e','center');
+  if (sub) text(sub,x+w/2,y+h/2+12,11,enabled===false?'#71868e':'#3d2c14','center','normal');
+}
+function drawBoard(){
+  // sea frame
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0a3d4d'); g.addColorStop(1,'#06222b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(255,255,255,0.05)';
+  for (let i=0;i<26;i++){ const x=hash(i,3)*W, y=hash(3,i)*H;
+    ctx.beginPath(); ctx.arc(x,y,1.6,0,6.29); ctx.fill(); }
+  ctx.save();
+  if (G.shake>0) ctx.translate(rand(-G.shake,G.shake),rand(-G.shake,G.shake));
+  // board shadow + tiles
+  ctx.fillStyle='rgba(0,0,0,0.4)'; rr(BX-8,BY-8,COLS*TILE+16,ROWS*TILE+16,14); ctx.fill();
+  for (let y=0;y<ROWS;y++) for (let x=0;x<COLS;x++) drawTile(x,y);
+  // reachable
+  if (G.selected && G.phase==='player'){
+    for (const k of G.reachable.dist.keys()){
+      const [x,y]=k.split(',').map(Number);
+      if (x===G.selected.x && y===G.selected.y) continue;
+      ctx.fillStyle='rgba(76,201,240,0.42)';
+      ctx.fillRect(BX+x*TILE+3,BY+y*TILE+3,TILE-6,TILE-6);
+      ctx.strokeStyle='rgba(190,240,255,0.8)'; ctx.lineWidth=2;
+      ctx.strokeRect(BX+x*TILE+3,BY+y*TILE+3,TILE-6,TILE-6);
+    }
+    // attackable foes: red corners
+    for (const t of targetsFrom(G.selected,G.selected.x,G.selected.y)){
+      const px=BX+t.x*TILE, py=BY+t.y*TILE, L=16;
+      ctx.strokeStyle=G.skillMode?'#ffd166':'#ff4757'; ctx.lineWidth=4;
+      for (const [cx,cy,dx,dy] of [[px,py,1,1],[px+TILE,py,-1,1],[px,py+TILE,1,-1],[px+TILE,py+TILE,-1,-1]]){
+        ctx.beginPath(); ctx.moveTo(cx+dx*3,cy+dy*L); ctx.lineTo(cx+dx*3,cy+dy*3);
+        ctx.lineTo(cx+dx*L,cy+dy*3); ctx.stroke();
+      }
+    }
+    const s=G.selected;
+    ctx.strokeStyle='#ffd166'; ctx.lineWidth=3.5;
+    ctx.strokeRect(BX+s.x*TILE+2,BY+s.y*TILE+2,TILE-4,TILE-4);
+  }
+  if (G.hover && inBoard(G.hover.x,G.hover.y)){
+    ctx.strokeStyle='rgba(255,255,255,0.75)'; ctx.lineWidth=2;
+    ctx.strokeRect(BX+G.hover.x*TILE+1,BY+G.hover.y*TILE+1,TILE-2,TILE-2);
+  }
+  // link chains
+  for (const L of G.links){
+    const ax=BX+(L.a.px+0.5)*TILE, ay=BY+(L.a.py+0.4)*TILE;
+    const bx2=BX+(L.b.px+0.5)*TILE, by2=BY+(L.b.py+0.4)*TILE;
+    ctx.strokeStyle='#ffd166'; ctx.lineWidth=3; ctx.setLineDash([7,5]);
+    ctx.lineDashOffset=-G.time*40;
+    ctx.beginPath(); ctx.moveTo(ax,ay);
+    ctx.quadraticCurveTo((ax+bx2)/2,Math.min(ay,by2)-34,bx2,by2); ctx.stroke();
+    ctx.setLineDash([]);
+    text('LINK +1',(ax+bx2)/2,Math.min(ay,by2)-40,13,'#ffd166','center');
+  }
+  const sorted=[...G.units].filter(u=>!u.dead).sort((a,b)=>a.py-b.py);
+  for (const u of sorted) drawUnit(u);
+  // particles + floaters
+  for (const p of G.particles){ ctx.globalAlpha=1-p.t/p.life;
+    ctx.fillStyle=p.color; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,6.29); ctx.fill(); }
+  ctx.globalAlpha=1;
+  for (const f of G.floaters){ ctx.globalAlpha=clamp(1.4-f.t,0,1);
+    ctx.font='bold '+(f.big?25:18)+'px Georgia,serif'; ctx.textAlign='center';
+    ctx.lineWidth=4; ctx.strokeStyle='rgba(6,34,43,0.85)';
+    ctx.strokeText(f.text,f.x,f.y-f.t*44); ctx.fillStyle=f.color;
+    ctx.fillText(f.text,f.x,f.y-f.t*44); }
+  ctx.globalAlpha=1;
+  ctx.restore();
+  drawHeader(); drawPanel();
+  if (G.banner && G.bannerT>0){
+    const a=clamp(Math.min(G.bannerT,2.2-G.bannerT)*2.2,0,1);
+    ctx.globalAlpha=a;
+    ctx.fillStyle='rgba(6,34,43,0.82)'; rr(150,300,560,104,16); ctx.fill();
+    ctx.strokeStyle='#ff8c42'; ctx.lineWidth=2.5; rr(150,300,560,104,16); ctx.stroke();
+    text(G.banner.title,430,338,34,'#f6f1e7','center');
+    text(G.banner.sub,430,374,16,'#ffd9a0','center','normal');
+    ctx.globalAlpha=1;
+  }
+}
+function drawHeader(){
+  text('TIDEFALL TACTICS',BX,40,30,'#f6f1e7','left');
+  text(MAPS[G.mapIdx].name,BX,70,16,'#9be7ff','left','normal');
+  const lv=tideLevel();
+  text('ROUND '+G.round,BX+430,40,20,'#ffd166','center');
+  text(TIDE_NAME[lv],BX+430,70,15,lv===2?'#ff9e7a':lv===0?'#8ff0b3':'#9be7ff','center');
+  // tide gauge
+  const gx=BX+560, gy=30;
+  ctx.fillStyle='rgba(255,255,255,0.14)'; rr(gx,gy,150,16,8); ctx.fill();
+  ctx.fillStyle=['#8ff0b3','#4cc9f0','#ff8c42','#4cc9f0'][ (G.round-1)%4 ];
+  rr(gx,gy,50*(lv+1),16,8); ctx.fill();
+  text('next: '+['LOW','MID','HIGH','MID'][G.round%4],gx+75,gy+30,12,'#cfe8ef','center','normal');
+  text('Score '+G.score,PX+430,40,18,'#f6f1e7','right');
+  text(G.phase==='player'?'YOUR PHASE':'ENEMY PHASE',PX+430,70,15,
+       G.phase==='player'?'#8ff0b3':'#ff9e7a','right');
+}
+function unitCard(u,x,y,w){
+  const c=CLASSES[u.cls];
+  ctx.fillStyle='rgba(255,255,255,0.07)'; rr(x,y,w,118,12); ctx.fill();
+  ctx.strokeStyle=c.color; ctx.lineWidth=2; rr(x,y,w,118,12); ctx.stroke();
+  ctx.fillStyle=c.color; ctx.beginPath(); ctx.arc(x+30,y+32,17,0,6.29); ctx.fill();
+  text(u.name[0],x+30,y+33,19,'#12262e','center');
+  text(u.name+'  ·  '+c.label+(u.side==='hero'?'  Lv'+u.level:''),x+56,y+24,18,'#f6f1e7','left');
+  text('HP '+u.hp+'/'+u.maxhp+'   ATK '+u.atk+'   DEF '+(u.def+(u.guard||0))+
+       '   MOV '+u.mov+'   RNG '+u.rmin+'-'+u.rmax,x+56,y+48,14,'#cfe8ef','left','normal');
+  const terr=TERRAIN[effTile(u.x,u.y)];
+  text('On '+terr.name+(terr.def?'  ('+(terr.def>0?'+':'')+terr.def+' DEF)':'')+
+       (isHigh(u.x,u.y)?'  ·  HIGH GROUND +2 dmg':'')+
+       (tileAt(u.x,u.y)==='~'&&nextTideLevel()===2?'  ·  ⚠ DROWNS NEXT ROUND':''),x+56,y+70,13,'#ffd9a0','left','normal');
+  if (u.side==='hero'){
+    text('Skill: '+c.skill+(u.cd>0?'  (ready in '+u.cd+')':'  — READY'),x+16,y+94,14,
+         u.cd>0?'#8fa8b0':'#ffd166','left');
+    ctx.fillStyle='rgba(255,255,255,0.14)'; rr(x+w-130,y+86,114,10,5); ctx.fill();
+    ctx.fillStyle='#ffd166'; rr(x+w-130,y+86,114*u.xp/100,10,5); ctx.fill();
+    text('XP '+u.xp,x+w-73,y+80,10,'#cfe8ef','center','normal');
+  }
+}
+function drawPanel(){
+  BUTTONS=[];
+  const x=PX, w=452;
+  ctx.fillStyle='rgba(8,44,56,0.88)'; rr(x-14,92,w+28,592,16); ctx.fill();
+  ctx.strokeStyle='rgba(155,231,255,0.35)'; ctx.lineWidth=1.5; rr(x-14,92,w+28,592,16); ctx.stroke();
+  const hoverUnit = G.hover ? unitAt(G.hover.x,G.hover.y) : null;
+  const focus = hoverUnit || G.selected;
+  let y=108;
+  if (focus){ unitCard(focus,x,y,w); y+=132; }
+  else {
+    text('Click a hero — blue tiles are where',x,y+16,16,'#f6f1e7','left','normal');
+    text('they can move, red corners who they',x,y+40,16,'#f6f1e7','left','normal');
+    text('can strike. Allies beside your target',x,y+64,16,'#ffd166','left','normal');
+    text('LINK: +1 damage each. Mind the tide!',x,y+88,16,'#9be7ff','left','normal');
+    y+=118;
+  }
+  // forecast
+  const sel=G.selected;
+  if (sel && hoverUnit && hoverUnit.side==='foe' &&
+      manhattan(sel,hoverUnit)>=sel.rmin && manhattan(sel,hoverUnit)<=sel.rmax){
+    const f=forecast(sel,hoverUnit);
+    ctx.fillStyle='rgba(255,140,66,0.14)'; rr(x,y,w,86,12); ctx.fill();
+    ctx.strokeStyle='#ff8c42'; rr(x,y,w,86,12); ctx.stroke();
+    text('FORECAST  '+sel.name+' → '+hoverUnit.name,x+16,y+20,15,'#ffd9a0','left');
+    text('Damage '+f.dmg+(f.link?'  (incl. LINK +'+f.link+')':'')+
+         (f.highBonus?'  (high ground +2)':'')+'    Hit '+f.hit+'%'+
+         (f.kills?'    ☠ LETHAL':''),x+16,y+46,16,'#ffffff','left');
+    text(f.canCounter?'Counter: '+f.counter+' dmg at '+f.counterHit+'%'
+                      :'No counterattack',x+16,y+70,14,'#cfe8ef','left','normal');
+    y+=100;
+  } else if (sel){
+    const tg=targetsFrom(sel,sel.x,sel.y).length;
+    text(sel.acted?'Done for this round.':
+         tg? tg+' foe(s) in range — click one to strike!'
+           :'Move, use a skill, or Wait.',x,y+14,15,'#cfe8ef','left','normal');
+    y+=36;
+  }
+  // squad strip
+  text('SQUAD',x,y+10,13,'#9be7ff','left');
+  heroes().concat(G.units.filter(u=>u.side==='hero'&&u.dead)).forEach((h,i)=>{
+    const hx=x+i*92;
+    ctx.fillStyle=h.dead?'rgba(255,255,255,0.05)':(h.acted?'rgba(255,255,255,0.10)':'rgba(255,140,66,0.22)');
+    rr(hx,y+22,84,44,9); ctx.fill();
+    if (G.selected===h){ ctx.strokeStyle='#ffd166'; ctx.lineWidth=2; rr(hx,y+22,84,44,9); ctx.stroke(); }
+    text(h.name,hx+42,y+36,14,h.dead?'#71868e':'#ffffff','center');
+    text(h.dead?'DOWN':h.hp+' HP',hx+42,y+55,12,h.dead?'#ff6b5e':'#8ff0b3','center','normal');
+  });
+  y+=82;
+  text('Foes left: '+foes().length+'    Kills: '+G.kills,x,y+8,14,'#cfe8ef','left','normal');
+  y+=28;
+  const canAct = sel && !sel.acted && G.phase==='player' && !G.busy;
+  button('skill',x,y,218,54, sel?CLASSES[sel.cls].skill:'Skill',
+    sel?(sel.cd>0?'ready in '+sel.cd+' round(s)':
+      {spear:'+4 DEF, self + neighbours',corsair:'strike twice at 65%',
+       archer:'6 dmg, plus-shaped area',tide:'8 dmg + shove 1 tile',
+       medic:'heal ally for 13'}[sel.cls]||''):'select a hero',
+    !!(canAct && sel.cd===0), G.skillMode?'#ffd166':'#4cc9f0');
+  button('wait',x+234,y,218,54,'Wait','end this hero',!!canAct,'#cfe8ef');
+  y+=68;
+  button('end',x,y,300,56,'END TURN','E',G.phase==='player'&&!G.busy,'#ff8c42');
+  button('mute',x+314,y,64,56,G.muted?'🔇':'🔊','',true,'#cfe8ef');
+  button('restart',x+388,y,64,56,'↺','',true,'#cfe8ef');
+  y+=72;
+  for (const line of G.log.slice(0,3)){
+    text('· '+line,x,y,13,'#8fa8b0','left','normal'); y+=20;
+  }
+  text('Arrows+Enter · Tab next hero · Q skill · Esc undo move · M mute',
+       x,672,12,'#71868e','left','normal');
+}
+function drawTitle(){
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0d5a73'); g.addColorStop(0.55,'#0a3d4d'); g.addColorStop(1,'#06222b');
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,H);
+  // sun + sea sparkle
+  const sg=ctx.createRadialGradient(1020,150,10,1020,150,240);
+  sg.addColorStop(0,'rgba(255,209,102,0.95)'); sg.addColorStop(0.25,'rgba(255,140,66,0.55)');
+  sg.addColorStop(1,'rgba(255,140,66,0)');
+  ctx.fillStyle=sg; ctx.fillRect(700,0,580,460);
+  ctx.fillStyle='#ffd166'; ctx.beginPath(); ctx.arc(1020,150,52,0,6.29); ctx.fill();
+  for (let i=0;i<90;i++){ ctx.fillStyle='rgba(255,255,255,'+(0.12+hash(i,7)*0.4)+')';
+    ctx.beginPath(); ctx.arc(hash(i,1)*W,hash(1,i)*H,1.7,0,6.29); ctx.fill(); }
+  // distant island silhouettes on the horizon
+  ctx.fillStyle='rgba(10,46,58,0.85)';
+  for (const [ix,iw,ih] of [[620,300,54],[950,420,76]]){
+    ctx.beginPath(); ctx.moveTo(ix,492);
+    ctx.quadraticCurveTo(ix+iw/2,492-ih,ix+iw,492); ctx.closePath(); ctx.fill();
+  }
+  // foreground sandbar the squad stands on
+  ctx.fillStyle='#e8cf9a';
+  ctx.beginPath(); ctx.ellipse(1010,668,330,42,0,0,6.29); ctx.fill();
+  ctx.fillStyle='#dfc184';
+  ctx.beginPath(); ctx.ellipse(1010,660,300,32,0,0,6.29); ctx.fill();
+  // waves
+  ctx.strokeStyle='rgba(155,231,255,0.5)'; ctx.lineWidth=2.5;
+  for (let r=0;r<5;r++){ ctx.beginPath();
+    for (let x=0;x<=W;x+=16){ const y=500+r*44+Math.sin(x*0.012+G.time*1.4+r)*6;
+      x===0?ctx.moveTo(x,y):ctx.lineTo(x,y); } ctx.stroke(); }
+  text('TIDEFALL',110,150,96,'#f6f1e7','left');
+  text('TACTICS',114,238,96,'#ff8c42','left');
+  text('Five sailors. Three drowning battlefields. One tide that fights both sides.',
+       116,300,21,'#cfe8ef','left','normal');
+  const feats=[
+    '🌊  The tide turns every round — shallows drown, causeways surface',
+    '🔗  LINK strikes: allies beside your target add +1 damage each',
+    '▲  High reef: +2 damage, +10 hit — hold it when the sea rises',
+    '⚔  5 classes with skills, XP and levels across a 3-map campaign',
+  ];
+  feats.forEach((f,i)=>text(f,116,352+i*36,18,'#eaf6fa','left','normal'));
+  BUTTONS=[];
+  button('start',116,520,300,68,'▶  SET SAIL','click or press Enter',true,'#ff8c42');
+  text('Mouse / touch, or arrows + Enter · Tab · Q · E · M mute',116,622,15,'#8fa8b0','left','normal');
+  // the squad on the sandbar, drawn large
+  if (G.units.length) G.units.filter(u=>u.side==='hero').forEach((u,i)=>{
+    const save={px:u.px,py:u.py,x:u.x,y:u.y};
+    const tx=820+i*96, ty=596;
+    u.px=(tx-BX)/TILE-0.5; u.py=(ty-BY)/TILE-0.52; u.x=9; u.y=7;
+    ctx.save(); ctx.translate(tx,ty); ctx.scale(1.55,1.55); ctx.translate(-tx,-ty);
+    drawUnit(u); ctx.restore();
+    text(u.name,tx,ty+52,15,'#f6f1e7','center');
+    u.px=save.px; u.py=save.py; u.x=save.x; u.y=save.y;
+  });
+}
+function drawEnd(){
+  drawBoard();
+  ctx.fillStyle='rgba(6,34,43,0.78)'; ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(8,44,56,0.94)'; rr(W/2-430,140,860,430,22); ctx.fill();
+  ctx.strokeStyle='#ff8c42'; ctx.lineWidth=2.5; rr(W/2-430,140,860,430,22); ctx.stroke();
+  const win=G.screen!=='defeat';
+  text(G.screen==='campaign'?'THE REEF IS YOURS!':win?'VICTORY!':'THE TIDE TAKES ALL',
+       W/2,210,62,win?'#ffd166':'#ff6b5e','center');
+  if (win){
+    text('★'.repeat(G.stars)+'☆'.repeat(3-G.stars),W/2,282,52,'#ffd166','center');
+    text(MAPS[G.mapIdx].name+' cleared in '+G.round+' rounds',W/2,338,21,'#f6f1e7','center','normal');
+    text('Score '+G.score+'   ·   Kills '+G.kills,W/2,374,19,'#cfe8ef','center','normal');
+    text(heroes().map(h=>h.name+' Lv'+h.level+' ('+h.hp+' HP)').join('   ·   '),
+         W/2,410,16,'#9be7ff','center','normal');
+  } else {
+    text('Your squad was lost beneath the waves on '+MAPS[G.mapIdx].name+'.',
+         W/2,300,20,'#f6f1e7','center','normal');
+    text('Score '+G.score+'   ·   Kills '+G.kills,W/2,340,18,'#cfe8ef','center','normal');
+  }
+  BUTTONS=[];
+  if (G.screen==='victory') button('next',W/2-170,460,340,66,'NEXT BATTLE →','squad heals 35%, levels carry',true,'#ff8c42');
+  else button('again',W/2-170,460,340,66,G.screen==='campaign'?'↺  SAIL AGAIN':'↺  TRY AGAIN','',true,'#ff8c42');
+}
+function draw(){
+  if (G.screen==='title') drawTitle();
+  else if (G.screen==='battle') drawBoard();
+  else drawEnd();
+}
+
+// ---------- input ----------
+function canvasPos(ev){
+  const r=cv.getBoundingClientRect();
+  const cx=(ev.touches?ev.touches[0].clientX:ev.clientX);
+  const cy=(ev.touches?ev.touches[0].clientY:ev.clientY);
+  return {x:(cx-r.left)*W/r.width, y:(cy-r.top)*H/r.height};
+}
+async function pressButton(id){
+  audio();
+  if (id==='start'||id==='again'){ startCampaign(); sfx('turn'); }
+  else if (id==='next'){ loadMap(G.mapIdx+1); G.screen='battle'; sfx('turn'); }
+  else if (id==='mute'){ G.muted=!G.muted; }
+  else if (id==='restart'){ startCampaign(); }
+  else if (id==='end'){ endPlayerTurn(); }
+  else if (id==='wait' && G.selected){ G.selected.acted=true; select(null); sfx('select'); maybeAutoEnd(); }
+  else if (id==='skill' && G.selected){
+    const u=G.selected;
+    if (u.cls==='spear'||u.cls==='medic'){ G.busy=true; await doSkill(u,null); G.busy=false; select(null); maybeAutoEnd(); }
+    else { G.skillMode=!G.skillMode; sfx('select');
+      logMsg(G.skillMode?'Choose a target for '+CLASSES[u.cls].skill+'!':'Skill cancelled.'); }
+  }
+}
+function maybeAutoEnd(){
+  if (G.screen==='battle' && G.phase==='player' && heroes().every(h=>h.acted))
+    setTimeout(()=>endPlayerTurn(), 350);
+}
+async function boardClick(gx,gy){
+  if (G.busy || G.phase!=='player' || G.screen!=='battle') return;
+  audio();
+  const u=unitAt(gx,gy), sel=G.selected;
+  if (sel && G.skillMode && u && u.side==='foe' &&
+      manhattan(sel,u)>=sel.rmin- (sel.cls==='archer'?1:0) && manhattan(sel,u)<=sel.rmax+ (sel.cls==='archer'?0:0)){
+    G.busy=true; await doSkill(sel,u); G.busy=false; select(null); maybeAutoEnd(); return;
+  }
+  if (sel && u && u.side==='foe' && !sel.acted &&
+      manhattan(sel,u)>=sel.rmin && manhattan(sel,u)<=sel.rmax){
+    G.busy=true; await doAttack(sel,u); G.busy=false; select(null); maybeAutoEnd(); return;
+  }
+  if (u && u.side==='hero' && !u.acted){ select(u); G.cursor={x:gx,y:gy}; return; }
+  if (sel && !sel.moved && !sel.acted && G.reachable.dist.has(key(gx,gy)) &&
+      !(gx===sel.x&&gy===sel.y)){
+    await playerMove(sel,gx,gy); return;
+  }
+  if (u && u.side==='hero') select(u);
+}
+cv.addEventListener('pointerdown', ev=>{
+  const p=canvasPos(ev);
+  for (const b of BUTTONS){
+    if (b.enabled && p.x>=b.x && p.x<=b.x+b.w && p.y>=b.y && p.y<=b.y+b.h){
+      pressButton(b.id); return;
+    }
+  }
+  if (G.screen==='title'){ pressButton('start'); return; }
+  const gx=Math.floor((p.x-BX)/TILE), gy=Math.floor((p.y-BY)/TILE);
+  if (inBoard(gx,gy)){ G.cursor={x:gx,y:gy}; G.hover={x:gx,y:gy}; boardClick(gx,gy); }
+});
+cv.addEventListener('pointermove', ev=>{
+  const p=canvasPos(ev);
+  const gx=Math.floor((p.x-BX)/TILE), gy=Math.floor((p.y-BY)/TILE);
+  G.hover = inBoard(gx,gy) ? {x:gx,y:gy} : null;
+});
+window.addEventListener('keydown', ev=>{
+  const k=ev.key;
+  if (G.screen==='title' && (k==='Enter'||k===' ')){ pressButton('start'); return; }
+  if (G.screen!=='battle'){
+    if (k==='Enter') pressButton(G.screen==='victory'?'next':'again');
+    return;
+  }
+  if (k.startsWith('Arrow')){
+    ev.preventDefault();
+    G.cursor.x=clamp(G.cursor.x+(k==='ArrowRight'?1:k==='ArrowLeft'?-1:0),0,COLS-1);
+    G.cursor.y=clamp(G.cursor.y+(k==='ArrowDown'?1:k==='ArrowUp'?-1:0),0,ROWS-1);
+    G.hover={...G.cursor};
+  }
+  else if (k==='Enter'){ boardClick(G.cursor.x,G.cursor.y); }
+  else if (k==='Tab'){ ev.preventDefault();
+    const ready=heroes().filter(h=>!h.acted);
+    if (ready.length){ const i=ready.indexOf(G.selected);
+      const n=ready[(i+1)%ready.length]; select(n); G.cursor={x:n.x,y:n.y}; G.hover={x:n.x,y:n.y}; } }
+  else if (k==='q'||k==='Q'){ pressButton('skill'); }
+  else if (k==='e'||k==='E'){ pressButton('end'); }
+  else if (k==='m'||k==='M'){ G.muted=!G.muted; }
+  else if (k==='Escape'){
+    const sel=G.selected;
+    if (G.skillMode) G.skillMode=false;
+    else if (sel && sel.moved && !sel.acted && sel.undo){
+      sel.x=sel.undo.x; sel.y=sel.undo.y; sel.px=sel.x; sel.py=sel.y;
+      sel.moved=false; select(sel); sfx('select');
+    } else select(null);
+  }
+});
+
+// ---------- main loop ----------
+let lastT=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-lastT)/1000); lastT=now;
+  G.time+=dt;
+  if (G.bannerT>0) G.bannerT-=dt;
+  if (G.shake>0) G.shake=Math.max(0,G.shake-dt*26);
+  for (const p of G.particles){ p.t+=dt; p.x+=p.vx*dt; p.y+=p.vy*dt; p.vy+=260*dt; }
+  G.particles=G.particles.filter(p=>p.t<p.life);
+  for (const f of G.floaters) f.t+=dt;
+  G.floaters=G.floaters.filter(f=>f.t<1.4);
+  for (const u of G.units){ if (u.flash>0)u.flash-=dt;
+    if (u.lunge){ u.lunge.t-=dt; if (u.lunge.t<=0)u.lunge=null; } }
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// ---------- deterministic screenshot states ----------
+function setupShot(){
+  seed = parseInt(qs.get('seed')||'7',10);
+  if (SHOT==='title'){ loadMap(0); G.screen='title'; G.bannerT=0; return; }
+  if (SHOT==='battle'){
+    loadMap(0); G.screen='battle'; G.round=2; G.bannerT=0; G.score=480; G.kills=2;
+    const mara=G.units.find(u=>u.name==='Mara'), juno=G.units.find(u=>u.name==='Juno');
+    const toma=G.units.find(u=>u.name==='Toma'), ilsa=G.units.find(u=>u.name==='Ilsa');
+    const sana=G.units.find(u=>u.name==='Sana');
+    const place=(u,x,y)=>{u.x=x;u.y=y;u.px=x;u.py=y;};
+    place(mara,7,4); place(juno,6,3); place(toma,2,5); place(ilsa,8,5); place(sana,6,6);
+    const brute=foes().find(u=>u.cls==='brute'); place(brute,6,4); brute.hp=19;
+    const raider=foes().find(u=>u.cls==='raider'); place(raider,3,3);
+    mara.level=2; mara.xp=55;
+    select(mara); G.hover={x:6,y:4}; G.cursor={x:6,y:4};
+    G.links=[{a:juno,b:brute,t:0}];
+    burst(6,4,'#ffd166',10,90);
+    G.log=['Mara can strike the Brine Brute.','Juno links from beside it: +1 damage!','High tide next round — mind the shallows.'];
+    return;
+  }
+  if (SHOT==='tide'){
+    loadMap(1); G.screen='battle'; G.round=3; G.bannerT=0; G.score=1240; G.kills=5;
+    const place=(u,x,y)=>{u.x=x;u.y=y;u.px=x;u.py=y;};
+    const mara=G.units.find(u=>u.name==='Mara'), juno=G.units.find(u=>u.name==='Juno');
+    const toma=G.units.find(u=>u.name==='Toma'), ilsa=G.units.find(u=>u.name==='Ilsa');
+    const sana=G.units.find(u=>u.name==='Sana');
+    place(mara,2,5); place(juno,7,3); place(toma,1,6); place(ilsa,6,5); place(sana,4,6);
+    mara.level=3; juno.level=2; ilsa.level=3; ilsa.xp=70;
+    const brute=foes().find(u=>u.cls==='brute'); place(brute,7,4); brute.hp=14;
+    select(ilsa); G.skillMode=true; G.hover={x:7,y:4};
+    G.links=[{a:juno,b:brute,t:0}];
+    burst(7,4,'#4cc9f0',26,190); burst(6,5,'#9be7ff',16,130);
+    floater(6,5,'SURGE','#4cc9f0',true);
+    showBanner('HIGH TIDE','The shallows drown — seek high reef!'); G.bannerT=1.6;
+    G.log=['Ilsa readies Surge on the Brute.','Juno links the strike: +1 damage.','Shallows are deep water this round.'];
+    return;
+  }
+  if (SHOT==='victory'){
+    loadMap(0); G.screen='victory'; G.round=6; G.stars=3; G.score=2310; G.kills=6; G.bannerT=0;
+    G.units.filter(u=>u.side==='foe').forEach(u=>u.dead=true);
+    G.units.filter(u=>u.side==='hero').forEach((u,i)=>{ u.level=2+(i===0?1:0); });
+    return;
+  }
+  loadMap(0); G.screen='title'; G.bannerT=0;
+}
+setupShot();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
